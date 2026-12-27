@@ -1,0 +1,125 @@
+name: Build LOKMAT Reader APK
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'lokmat-ebook-reader-android.zip'
+      - '.github/workflows/build.yml'
+      - 'native/**'
+      - 'mobi/**'
+      - 'tests/**'
+      - 'app/**'
+      - 'scripts/**'
+      - '*.gradle'
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@v4
+      - name: Locate project
+        shell: bash
+        run: |
+          if [ -f lokmat-ebook-reader-android.zip ]; then
+            mkdir -p build-src; unzip -q -o lokmat-ebook-reader-android.zip -d build-src
+          else
+            mkdir -p build-src
+            cp -r app native mobi scripts tests build.gradle settings.gradle build-src/
+          fi
+          test -f build-src/native/Cargo.toml
+          test -f build-src/app/build.gradle
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.10.2'
+      - name: Set up Rust and Android NDK
+        shell: bash
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup target add aarch64-linux-android
+          cargo install cargo-ndk --version 4.1.2 --locked
+          NDK="$ANDROID_HOME/ndk/27.3.13750724"
+          test -f "$NDK/source.properties"
+          for var in ANDROID_NDK_HOME ANDROID_NDK_ROOT ANDROID_NDK; do
+            echo "$var=$NDK" >> "$GITHUB_ENV"
+          done
+          cmake --version
+          test -d "$ANDROID_HOME/platforms/android-35"
+      - name: Test importers and build host Kindle adapter
+        working-directory: build-src
+        run: |
+          python3 tests/make_fixtures.py
+          curl -fsSL --retry 3 https://repo.maven.apache.org/maven2/org/jsoup/jsoup/1.18.3/jsoup-1.18.3.jar -o "$RUNNER_TEMP/jsoup.jar"
+          curl -fsSL --retry 3 https://repo.maven.apache.org/maven2/net/java/dev/jna/jna/5.17.0/jna-5.17.0.jar -o "$RUNNER_TEMP/jna.jar"
+          javac -cp "$RUNNER_TEMP/jsoup.jar:$RUNNER_TEMP/jna.jar" -d "$RUNNER_TEMP/reader-test" app/src/main/java/com/demo/lokmatreader/DocumentParser.java app/src/main/java/com/demo/lokmatreader/KindleImport.java tests/ImportAudit.java
+          java -cp "$RUNNER_TEMP/reader-test:$RUNNER_TEMP/jsoup.jar:$RUNNER_TEMP/jna.jar" com.demo.lokmatreader.ImportAudit tests/fixtures/*
+          bash scripts/build_mobi.sh gcc "$RUNNER_TEMP/libreader_mobi.so"
+          python3 tests/audit.py
+      - name: Build DRM-free Kindle parser for ARM64
+        working-directory: build-src
+        run: |
+          CC="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang"
+          bash scripts/build_mobi.sh "$CC" app/src/main/jniLibs/arm64-v8a/libreader_mobi.so
+          test -s app/src/main/jniLibs/arm64-v8a/libreader_mobi.so
+      - name: Download official model packs
+        run: python3 build-src/scripts/prepare_models.py
+      - name: Native CPU smoke test with both genuine models
+        working-directory: build-src/native
+        env:
+          RAYON_NUM_THREADS: '2'
+        run: cargo run --release --bin smoke -- ../app/src/main/assets/models/18m ../app/src/main/assets/models/7m
+      - name: Compile ARM64 inference library
+        working-directory: build-src/native
+        env:
+          CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS: '-C target-cpu=generic -C link-arg=-Wl,-z,max-page-size=16384'
+        run: |
+          # Force CMake dependencies (SentencePiece) to use the same ARM64 NDK.
+          cat > "$RUNNER_TEMP/pocket-android.cmake" <<CMAKE
+          set(ANDROID_ABI arm64-v8a CACHE STRING "" FORCE)
+          set(ANDROID_PLATFORM android-26 CACHE STRING "" FORCE)
+          include("$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake")
+          CMAKE
+          export CMAKE_TOOLCHAIN_FILE="$RUNNER_TEMP/pocket-android.cmake"
+          export CXXSTDLIB=c++_shared
+          cargo ndk -t arm64-v8a --platform 26 -o ../app/src/main/jniLibs build --release --lib
+          LIB=../app/src/main/jniLibs/arm64-v8a/liblokmat_pocket.so
+          test -s "$LIB"
+          TOOLCHAIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64"
+          "$TOOLCHAIN/bin/llvm-readelf" -d "$LIB"
+          if "$TOOLCHAIN/bin/llvm-readelf" -d "$LIB" | grep -q 'libc++_shared.so'; then
+            cp "$TOOLCHAIN/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so" "$(dirname "$LIB")/"
+          fi
+      - name: Build Android APK
+        working-directory: build-src
+        run: gradle --no-daemon :app:assembleDebug
+      - name: Verify models and native libraries packaged
+        working-directory: build-src
+        run: |
+          python3 - <<'PY'
+          import zipfile
+          with zipfile.ZipFile('app/build/outputs/apk/debug/app-debug.apk') as z:
+              for model in ['18m','7m']:
+                  for f in ['model.safetensors','config.yaml','tokenizer.model','alba.safetensors']:
+                      assert z.getinfo(f'assets/models/{model}/{f}').file_size>0
+              assert z.getinfo('assets/index.html').file_size>20000
+              assert z.getinfo('lib/arm64-v8a/libreader_mobi.so').file_size>0
+              assert z.getinfo('assets/licenses/libmobi-LGPL-3.txt').file_size>0
+              assert z.getinfo('lib/arm64-v8a/liblokmat_pocket.so').file_size>0
+              assert z.getinfo('lib/arm64-v8a/libjnidispatch.so').file_size>0
+              print('APK verified')
+          PY
+          cp app/build/outputs/apk/debug/app-debug.apk lokmat-ebook-reader.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lokmat-ebook-reader-apk
+          path: |
+            build-src/lokmat-ebook-reader.apk
+            build-src/app/src/main/assets/models/manifest.json
+          compression-level: 0
+          if-no-files-found: error
